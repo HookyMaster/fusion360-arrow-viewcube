@@ -15,6 +15,7 @@ IS_WINDOWS = platform.system() == 'Windows'
 
 EVENT_ID = 'hookmaster.arrow_view_cube.rotate'
 STEP_DEGREES = 5.0
+MAX_ELEVATION_DEGREES = 89.0
 # Zoom scales the camera viewExtents (the proven Fusion zoom method). A value
 # < 1 shrinks the extents (zoom in); zoom-out uses the reciprocal.
 ZOOM_STEP = 0.85
@@ -22,8 +23,16 @@ ZOOM_STEP = 0.85
 # so panning covers more ground when zoomed out (matches the intuitive feel).
 PAN_FRACTION = 0.10
 POLL_INTERVAL_SECONDS = 0.015
-INITIAL_REPEAT_DELAY_SECONDS = 0.28
-REPEAT_INTERVAL_SECONDS = 0.045
+# Holding a key moves the view continuously: every poll frame applies
+# (elapsed time * UNITS_PER_SECOND) "units", where one unit is one old
+# discrete step (STEP_DEGREES of orbit/roll, one ZOOM_STEP, one pan step).
+# A quick tap still moves exactly one unit.
+UNITS_PER_SECOND = 20.0
+# Cap on the time credited to a single frame so a stall does not cause a jump.
+MAX_FRAME_SECONDS = 0.05
+# Per-frame diagnostics go to debug.log only when this is True; writing a file
+# on every frame makes the motion stutter.
+DEBUG_LOG = False
 
 SETTINGS_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'settings.json')
 DEBUG_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug.log')
@@ -32,6 +41,8 @@ DEBUG_LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'debug
 def _debug_log(message):
     # _app.log output is not always visible in Fusion's log files, so mirror
     # startup/runtime diagnostics to a file next to settings.json for debugging.
+    if not DEBUG_LOG:
+        return
     try:
         with open(DEBUG_LOG_PATH, 'a', encoding='utf-8') as log_file:
             log_file.write('{}  {}\n'.format(time.strftime('%Y-%m-%d %H:%M:%S'), message))
@@ -225,6 +236,47 @@ def _rotate_vector(vector, axis, angle_radians):
     return _add(_add(term_1, term_2), term_3)
 
 
+_orbit_mode_cache = (None, 'turntable')
+
+
+def _orbit_mode():
+    """'turntable' (default): horizontal arrows spin around the world up axis,
+    the horizon stays level and pitch is clamped before the poles.
+    'trackball': original behaviour, orbit around the camera's own axes."""
+    global _orbit_mode_cache
+    try:
+        mtime = os.path.getmtime(SETTINGS_PATH)
+    except OSError:
+        return 'turntable'
+    if _orbit_mode_cache[0] == mtime:
+        return _orbit_mode_cache[1]
+    mode = 'turntable'
+    try:
+        with open(SETTINGS_PATH, 'r', encoding='utf-8-sig') as settings_file:
+            value = str(json.load(settings_file).get('orbit_mode', 'turntable'))
+        if value.strip().lower() == 'trackball':
+            mode = 'trackball'
+    except Exception:
+        pass
+    _orbit_mode_cache = (mtime, mode)
+    return mode
+
+
+def _world_up():
+    try:
+        orientation = _app.preferences.generalPreferences.defaultModelingOrientation
+        if orientation == adsk.core.DefaultModelingOrientations.YUpModelingOrientation:
+            return adsk.core.Vector3D.create(0, 1, 0)
+    except Exception:
+        pass
+    return adsk.core.Vector3D.create(0, 0, 1)
+
+
+def _elevation(vector, world_up):
+    unit = _normalized(vector)
+    return math.asin(max(-1.0, min(1.0, _dot(unit, world_up))))
+
+
 def _rotate_camera(dx, dy, roll, zoom=0, pan_x=0, pan_y=0):
     viewport = _app.activeViewport
     if not viewport:
@@ -234,6 +286,38 @@ def _rotate_camera(dx, dy, roll, zoom=0, pan_x=0, pan_y=0):
     target = camera.target
     eye_offset = target.vectorTo(camera.eye)
     up = _normalized(camera.upVector)
+
+    if (dx or dy) and _orbit_mode() == 'turntable':
+        world_up = _world_up()
+        # Horizontal arrows: spin around the WORLD up axis (no horizon drift).
+        if dx:
+            yaw = math.radians(-STEP_DEGREES * dx)
+            eye_offset = _rotate_vector(eye_offset, world_up, yaw)
+            up = _rotate_vector(up, world_up, yaw)
+        # Vertical arrows: pitch around the screen-right axis, clamped so the
+        # camera never goes over the pole (that is what flipped the view).
+        if dy:
+            view_direction = _normalized(_scaled(eye_offset, -1.0))
+            right = _normalized(_cross(view_direction, up))
+            pitch = math.radians(STEP_DEGREES * dy)
+            before = _elevation(eye_offset, world_up)
+            # Rotating about the (horizontal) right axis changes elevation by
+            # exactly +/- the angle. Find the sign with a tiny probe rotation
+            # (asin wraps past the pole, so the result can't be measured directly).
+            probe = _elevation(_rotate_vector(eye_offset, right, 1e-3), world_up)
+            direction = 1.0 if probe >= before else -1.0
+            limit = math.radians(MAX_ELEVATION_DEGREES)
+            target_elevation = max(-limit, min(limit, before + direction * pitch))
+            pitch = (target_elevation - before) * direction
+            eye_offset = _rotate_vector(eye_offset, right, pitch)
+        # Re-level: derive "up" from world up so the horizon is straight.
+        view_direction = _normalized(_scaled(eye_offset, -1.0))
+        leveled = _add(world_up, _scaled(view_direction, -_dot(world_up, view_direction)))
+        # Looking straight along the world axis (top/bottom view): no horizon
+        # to level against, keep the current up vector.
+        if math.sqrt(_dot(leveled, leveled)) > 1e-6:
+            up = _normalized(leveled)
+        dx = dy = 0
 
     # Horizontal arrows orbit around the current camera-up direction.
     if dx:
@@ -300,7 +384,11 @@ def _rotate_camera(dx, dy, roll, zoom=0, pan_x=0, pan_y=0):
         target.y + eye_offset.y,
         target.z + eye_offset.z,
     )
-    camera.upVector = _normalized(up)
+    # Keep "up" exactly perpendicular to the view direction so numerical drift
+    # never makes Fusion re-derive (and visibly twist) the camera axes.
+    view_direction = _normalized(_scaled(eye_offset, -1.0))
+    up = _normalized(_add(up, _scaled(view_direction, -_dot(up, view_direction))))
+    camera.upVector = up
     camera.isSmoothTransition = False
     camera.isFitView = False
     viewport.camera = camera
@@ -453,14 +541,15 @@ def _queue_rotation(dx, dy, roll=0, zoom=0, pan_x=0, pan_y=0):
 def _poll_keyboard():
     bindings = _load_bindings()
     settings_mtime = None
-    pressed_since = {}
-    last_repeat = {}
+    # Units already applied to each key since it went down (see below).
+    applied = {}
     # Each arrow key latches its action mode (orbit/pan/roll-zoom) at the
     # instant it goes down and keeps it until released. Without this, a
     # modifier released a split second before the arrow key would flip the
     # still-pressed arrow into a different action (e.g. pan -> orbit),
     # which visibly rotates the ViewCube during a pan gesture.
     key_mode = {}
+    last_frame = time.monotonic()
 
     while not _stop_event.wait(POLL_INTERVAL_SECONDS):
         try:
@@ -470,42 +559,46 @@ def _poll_keyboard():
         if current_mtime != settings_mtime:
             settings_mtime = current_mtime
             bindings = _load_bindings()
-            pressed_since.clear()
-            last_repeat.clear()
+            applied.clear()
             key_mode.clear()
 
-        keys = tuple(bindings.values())
+        now = time.monotonic()
+        frame_seconds = min(now - last_frame, MAX_FRAME_SECONDS)
+        last_frame = now
+
         if not _fusion_is_foreground():
-            pressed_since.clear()
+            applied.clear()
             key_mode.clear()
             continue
 
-        now = time.monotonic()
+        modifiers = (bindings['roll_modifier'], bindings['pan_modifier'])
+        # (key, units, mode) triples to apply this frame.
         fired = []
-        for key in keys:
-            is_down = _key_down(key)
-            if not is_down:
-                pressed_since.pop(key, None)
-                key_mode.pop(key, None)
+        for key in set(bindings.values()):
+            if key in modifiers:
                 continue
-
-            if key not in pressed_since:
-                pressed_since[key] = now
-                last_repeat[key] = now
-                # Latch the mode from the modifier state at press time.
-                if _key_down(bindings['roll_modifier']):
-                    key_mode[key] = 'rollzoom'
-                elif _key_down(bindings['pan_modifier']):
-                    key_mode[key] = 'pan'
-                else:
-                    key_mode[key] = 'orbit'
-                fired.append(key)
-            elif (
-                now - pressed_since[key] >= INITIAL_REPEAT_DELAY_SECONDS
-                and now - last_repeat[key] >= REPEAT_INTERVAL_SECONDS
-            ):
-                last_repeat[key] = now
-                fired.append(key)
+            if _key_down(key):
+                if key not in applied:
+                    applied[key] = 0.0
+                    # Latch the mode from the modifier state at press time.
+                    if _key_down(bindings['roll_modifier']):
+                        key_mode[key] = 'rollzoom'
+                    elif _key_down(bindings['pan_modifier']):
+                        key_mode[key] = 'pan'
+                    else:
+                        key_mode[key] = 'orbit'
+                # Continuous motion: movement is proportional to elapsed time,
+                # so holding a key glides instead of jumping in discrete steps.
+                units = frame_seconds * UNITS_PER_SECOND
+                applied[key] += units
+                fired.append((key, units, key_mode[key]))
+            elif key in applied:
+                # Released. A tap shorter than one unit still moves a full
+                # step; top up whatever is missing.
+                missing = 1.0 - applied.pop(key)
+                mode = key_mode.pop(key, 'orbit')
+                if missing > 0:
+                    fired.append((key, missing, mode))
 
         # Unified for both platforms; the mode latched at press time decides
         # what each arrow does:
@@ -513,19 +606,16 @@ def _poll_keyboard():
         #   pan     -> horizontal: pan_x, vertical: pan_y   (Shift)
         #   rollzoom-> horizontal: roll,  vertical: zoom    (Ctrl / Command)
         # Dedicated zoom keys (PageUp/PageDown) always zoom regardless.
-        dx = dy = roll = zoom = pan_x = pan_y = 0
-        for key in fired:
+        dx = dy = roll = zoom = pan_x = pan_y = 0.0
+        for key, units, mode in fired:
             if key == bindings['zoom_in']:
-                zoom += 1
+                zoom += units
                 continue
             if key == bindings['zoom_out']:
-                zoom -= 1
+                zoom -= units
                 continue
-            if key in (bindings['roll_modifier'], bindings['pan_modifier']):
-                continue
-            sign = 1 if key in (bindings['right'], bindings['up']) else -1
+            sign = units if key in (bindings['right'], bindings['up']) else -units
             is_horizontal = key in (bindings['left'], bindings['right'])
-            mode = key_mode.get(key, 'orbit')
             if mode == 'rollzoom':
                 if is_horizontal:
                     roll += sign
@@ -543,11 +633,6 @@ def _poll_keyboard():
                     dy += sign
 
         if dx or dy or roll or zoom or pan_x or pan_y:
-            _debug_log(
-                'FRAME dx={} dy={} roll={} zoom={} pan_x={} pan_y={}'.format(
-                    dx, dy, roll, zoom, pan_x, pan_y
-                )
-            )
             _queue_rotation(dx, dy, roll, zoom, pan_x, pan_y)
 
 
