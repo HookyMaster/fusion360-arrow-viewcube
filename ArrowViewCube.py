@@ -15,6 +15,7 @@ IS_WINDOWS = platform.system() == 'Windows'
 
 EVENT_ID = 'hookmaster.arrow_view_cube.rotate'
 STEP_DEGREES = 5.0
+MAX_ELEVATION_DEGREES = 89.0
 # Zoom scales the camera viewExtents (the proven Fusion zoom method). A value
 # < 1 shrinks the extents (zoom in); zoom-out uses the reciprocal.
 ZOOM_STEP = 0.85
@@ -225,6 +226,33 @@ def _rotate_vector(vector, axis, angle_radians):
     return _add(_add(term_1, term_2), term_3)
 
 
+def _orbit_mode():
+    """'turntable' (default): horizontal arrows spin around the world up axis,
+    the horizon stays level and pitch is clamped before the poles.
+    'trackball': original behaviour, orbit around the camera's own axes."""
+    try:
+        with open(SETTINGS_PATH, 'r', encoding='utf-8-sig') as settings_file:
+            mode = str(json.load(settings_file).get('orbit_mode', 'turntable'))
+        return 'trackball' if mode.strip().lower() == 'trackball' else 'turntable'
+    except Exception:
+        return 'turntable'
+
+
+def _world_up():
+    try:
+        orientation = _app.preferences.generalPreferences.defaultModelingOrientation
+        if orientation == adsk.core.DefaultModelingOrientations.YUpModelingOrientation:
+            return adsk.core.Vector3D.create(0, 1, 0)
+    except Exception:
+        pass
+    return adsk.core.Vector3D.create(0, 0, 1)
+
+
+def _elevation(vector, world_up):
+    unit = _normalized(vector)
+    return math.asin(max(-1.0, min(1.0, _dot(unit, world_up))))
+
+
 def _rotate_camera(dx, dy, roll, zoom=0, pan_x=0, pan_y=0):
     viewport = _app.activeViewport
     if not viewport:
@@ -234,6 +262,38 @@ def _rotate_camera(dx, dy, roll, zoom=0, pan_x=0, pan_y=0):
     target = camera.target
     eye_offset = target.vectorTo(camera.eye)
     up = _normalized(camera.upVector)
+
+    if (dx or dy) and _orbit_mode() == 'turntable':
+        world_up = _world_up()
+        # Horizontal arrows: spin around the WORLD up axis (no horizon drift).
+        if dx:
+            yaw = math.radians(-STEP_DEGREES * dx)
+            eye_offset = _rotate_vector(eye_offset, world_up, yaw)
+            up = _rotate_vector(up, world_up, yaw)
+        # Vertical arrows: pitch around the screen-right axis, clamped so the
+        # camera never goes over the pole (that is what flipped the view).
+        if dy:
+            view_direction = _normalized(_scaled(eye_offset, -1.0))
+            right = _normalized(_cross(view_direction, up))
+            pitch = math.radians(STEP_DEGREES * dy)
+            before = _elevation(eye_offset, world_up)
+            # Rotating about the (horizontal) right axis changes elevation by
+            # exactly +/- the angle. Find the sign with a tiny probe rotation
+            # (asin wraps past the pole, so the result can't be measured directly).
+            probe = _elevation(_rotate_vector(eye_offset, right, 1e-3), world_up)
+            direction = 1.0 if probe >= before else -1.0
+            limit = math.radians(MAX_ELEVATION_DEGREES)
+            target_elevation = max(-limit, min(limit, before + direction * pitch))
+            pitch = (target_elevation - before) * direction
+            eye_offset = _rotate_vector(eye_offset, right, pitch)
+        # Re-level: derive "up" from world up so the horizon is straight.
+        view_direction = _normalized(_scaled(eye_offset, -1.0))
+        leveled = _add(world_up, _scaled(view_direction, -_dot(world_up, view_direction)))
+        # Looking straight along the world axis (top/bottom view): no horizon
+        # to level against, keep the current up vector.
+        if math.sqrt(_dot(leveled, leveled)) > 1e-6:
+            up = _normalized(leveled)
+        dx = dy = 0
 
     # Horizontal arrows orbit around the current camera-up direction.
     if dx:
@@ -300,7 +360,11 @@ def _rotate_camera(dx, dy, roll, zoom=0, pan_x=0, pan_y=0):
         target.y + eye_offset.y,
         target.z + eye_offset.z,
     )
-    camera.upVector = _normalized(up)
+    # Keep "up" exactly perpendicular to the view direction so numerical drift
+    # never makes Fusion re-derive (and visibly twist) the camera axes.
+    view_direction = _normalized(_scaled(eye_offset, -1.0))
+    up = _normalized(_add(up, _scaled(view_direction, -_dot(up, view_direction))))
+    camera.upVector = up
     camera.isSmoothTransition = False
     camera.isFitView = False
     viewport.camera = camera

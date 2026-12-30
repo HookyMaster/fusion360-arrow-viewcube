@@ -233,6 +233,25 @@ Here `Alt+A`/`Alt+D` roll, `Alt+W`/`Alt+S` zoom; `PageUp`/`PageDown` still zoom 
 - Changes take effect **immediately** on save — no restart needed.
 - `settings.json` works identically on Windows and macOS with the same key names.
 
+### 轨道模式 / Orbit mode
+
+`settings.json` 顶层的 `orbit_mode` 控制方向键的旋转方式（与 `bindings` 同级，可选）：
+
+The optional top-level `orbit_mode` entry (next to `bindings`) controls how the arrow keys orbit:
+
+```json
+{
+  "orbit_mode": "turntable"
+}
+```
+
+- `turntable`（默认 / default）：左右键绕世界竖直轴（Z 轴向上或 Y 轴向上，取决于 Fusion 的建模方向设置）旋转，地平线始终保持水平；上下键的俯仰角限制在 ±89°，不会翻越极点导致视图颠倒。 / Left/right spin around the world up axis (Z-up or Y-up, following Fusion's modeling orientation preference) so the horizon stays level; up/down pitch is clamped to ±89° so the view can no longer flip over the pole.
+- `trackball`：旧版行为，绕相机自身的轴旋转。 / The previous behaviour: orbit around the camera's own axes.
+
+在 `turntable` 模式下，每次方向键旋转都会校正相机的上方向，因此之前通过 `roll_modifier` 做的桶滚会在下一次旋转时被拉平；需要保留桶滚时请使用 `trackball`。
+
+In `turntable` mode every orbit step re-levels the camera's up vector, so a roll made with `roll_modifier` is straightened by the next orbit step; use `trackball` if you want to keep a rolled view.
+
 ## 安装 / Install
 
 1. 将整个 `ArrowViewCube` 文件夹复制到插件目录：
